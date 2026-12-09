@@ -3,6 +3,9 @@
 Describe a project — name, description, features, tech stack, install and
 usage notes — and get back a structured, ready-to-commit `README.md`,
 written by any OpenAI-compatible LLM API (OpenRouter by default).
+Two deterministic helpers need no LLM key: `POST /toc` builds a table of
+contents from Markdown, and `POST /badges` renders shields.io badge
+Markdown.
 
 Built with FastAPI. The only runtime dependencies are `fastapi` and
 `uvicorn`; the LLM call itself uses Python's standard-library `urllib`.
@@ -33,6 +36,8 @@ answers `503` with instructions instead of crashing:
 | GET    | `/`         | Service info and endpoint list           |
 | GET    | `/health`   | Health check → `{"status": "ok", ...}`   |
 | POST   | `/generate` | Generate a README from project metadata  |
+| POST   | `/toc`      | Table of contents from Markdown (offline, no LLM key) |
+| POST   | `/badges`   | shields.io badge Markdown (offline, no LLM key) |
 
 All errors use a consistent shape: `{"error": "..."}`.
 CORS is wide open — this is a developer tool.
@@ -69,6 +74,56 @@ and usage.
 The model is instructed to use only the facts provided — no invented
 features, commands, or URLs — and a wrapping code fence, if the model
 adds one, is stripped before returning.
+
+## Table of contents — `POST /toc`
+
+Parses ATX headings (headings inside code fences are ignored), computes
+GitHub-style anchors (duplicates get `-1`, `-2`, … suffixes), and
+returns both a ready-to-paste nested bullet list and the structured
+entries. `max_depth` defaults to 3.
+
+```bash
+curl -X POST http://localhost:8000/toc \
+  -H 'Content-Type: application/json' \
+  -d '{"markdown": "# My Project\n\n## Features\n\n## Usage\n\n### Advanced Usage\n"}'
+```
+
+```json
+{
+  "toc": "- [My Project](#my-project)\n  - [Features](#features)\n  - [Usage](#usage)\n    - [Advanced Usage](#advanced-usage)",
+  "entries": [
+    {"level": 1, "text": "My Project", "anchor": "my-project"},
+    {"level": 2, "text": "Features", "anchor": "features"},
+    {"level": 2, "text": "Usage", "anchor": "usage"},
+    {"level": 3, "text": "Advanced Usage", "anchor": "advanced-usage"}
+  ]
+}
+```
+
+## Badges — `POST /badges`
+
+Send a list of `{label, message, color}` (optional `style` and `logo`)
+and get shields.io static-badge Markdown, one badge per line, with
+correct shields escaping (`-` → `--`, `_` → `__`, space → `_`).
+
+```bash
+curl -X POST http://localhost:8000/badges \
+  -H 'Content-Type: application/json' \
+  -d '{"badges": [{"label": "build", "message": "passing", "color": "brightgreen"}, {"label": "python", "message": "3.12", "color": "blue"}]}'
+```
+
+```json
+{
+  "markdown": "![build: passing](https://img.shields.io/badge/build-passing-brightgreen)\n![python: 3.12](https://img.shields.io/badge/python-3.12-blue)"
+}
+```
+
+## Tests
+
+```bash
+pip install pytest httpx
+pytest
+```
 
 ## License
 

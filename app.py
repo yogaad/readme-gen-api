@@ -2,6 +2,8 @@
 
 POST /generate takes project metadata (name, description, features, tech
 stack, install/usage notes) and returns a ready-to-use Markdown README.
+POST /toc (table of contents from Markdown) and POST /badges (shields.io
+badge Markdown) are deterministic and work without an LLM key.
 
 The LLM call goes to any OpenAI-compatible chat API (OpenRouter by
 default). Configuration via environment:
@@ -13,7 +15,9 @@ default). Configuration via environment:
 
 import json
 import os
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import List, Optional
 
@@ -67,6 +71,38 @@ class GenerateRequest(BaseModel):
 
 
 class GenerateResponse(BaseModel):
+    markdown: str
+
+
+class TocRequest(BaseModel):
+    markdown: str = Field(..., min_length=1)
+    max_depth: int = Field(default=3, ge=1, le=6)
+
+
+class TocEntry(BaseModel):
+    level: int
+    text: str
+    anchor: str
+
+
+class TocResponse(BaseModel):
+    toc: str
+    entries: List[TocEntry]
+
+
+class BadgeItem(BaseModel):
+    label: str = Field(..., min_length=1)
+    message: str = Field(..., min_length=1)
+    color: str = Field(..., min_length=1)
+    style: Optional[str] = None
+    logo: Optional[str] = None
+
+
+class BadgesRequest(BaseModel):
+    badges: List[BadgeItem] = Field(..., min_length=1, max_length=50)
+
+
+class BadgesResponse(BaseModel):
     markdown: str
 
 
@@ -134,6 +170,74 @@ def strip_code_fence(text: str) -> str:
     return stripped
 
 
+# ---------------------------------------------------------------- toc / badges (offline)
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+
+
+def github_anchor(text: str, seen: dict) -> str:
+    """GitHub-style heading anchor: lowercase, drop punctuation, spaces
+    become hyphens, duplicates get -1, -2, ... suffixes."""
+    anchor = re.sub(r"[^\w\- ]", "", text.strip().lower(), flags=re.UNICODE)
+    anchor = anchor.replace(" ", "-")
+    base = anchor
+    if base in seen:
+        seen[base] += 1
+        anchor = f"{base}-{seen[base]}"
+    else:
+        seen[base] = 0
+    return anchor
+
+
+def build_toc(markdown: str, max_depth: int):
+    entries: List[TocEntry] = []
+    seen: dict = {}
+    in_fence = False
+    for line in markdown.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = HEADING_RE.match(line)
+        if not m:
+            continue
+        level = len(m.group(1))
+        text = m.group(2).strip()
+        anchor = github_anchor(text, seen)  # anchors exist for every heading
+        if level > max_depth or not text:
+            continue
+        entries.append(TocEntry(level=level, text=text, anchor=anchor))
+    if not entries:
+        return "", entries
+    min_level = min(e.level for e in entries)
+    lines = [
+        f"{'  ' * (e.level - min_level)}- [{e.text}](#{e.anchor})"
+        for e in entries
+    ]
+    return "\n".join(lines), entries
+
+
+def shields_escape(text: str) -> str:
+    """Escape a shields.io static-badge path segment."""
+    escaped = text.replace("-", "--").replace("_", "__").replace(" ", "_")
+    return urllib.parse.quote(escaped, safe="")
+
+
+def badge_markdown(item: BadgeItem) -> str:
+    url = (
+        "https://img.shields.io/badge/"
+        f"{shields_escape(item.label)}-{shields_escape(item.message)}-{shields_escape(item.color)}"
+    )
+    params = {}
+    if item.style:
+        params["style"] = item.style
+    if item.logo:
+        params["logo"] = item.logo
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    return f"![{item.label}: {item.message}]({url})"
+
+
 # ---------------------------------------------------------------- routes
 @app.get("/")
 def root():
@@ -144,6 +248,8 @@ def root():
             "GET /": "Service info",
             "GET /health": "Health check",
             "POST /generate": "Generate a README {project, description, features[], tech_stack[], install?, usage?}",
+            "POST /toc": "Table of contents from Markdown {markdown, max_depth?} — no LLM key needed",
+            "POST /badges": "shields.io badge Markdown from [{label, message, color, style?, logo?}] — no LLM key needed",
         },
     }
 
@@ -151,6 +257,20 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "ok", "service": SERVICE}
+
+
+@app.post("/toc")
+def toc(payload: TocRequest):
+    """Deterministic table of contents. No LLM key needed."""
+    toc_text, entries = build_toc(payload.markdown, payload.max_depth)
+    return TocResponse(toc=toc_text, entries=entries)
+
+
+@app.post("/badges")
+def badges(payload: BadgesRequest):
+    """Deterministic shields.io badge Markdown. No LLM key needed."""
+    markdown = "\n".join(badge_markdown(item) for item in payload.badges)
+    return BadgesResponse(markdown=markdown)
 
 
 @app.post("/generate")
